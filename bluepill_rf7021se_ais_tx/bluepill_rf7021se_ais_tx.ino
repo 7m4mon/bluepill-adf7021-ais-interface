@@ -1,9 +1,11 @@
+// C8 + 8 KiB STM32duino bootloader: firmware BIN must be <= 57,344 bytes.
+// SD demo v2: synchronized RF AIS + USART3 own GPS, SPI2, TX LED on PB5.
 // Debug variant: omit per-AIS-transmission RF calculation and STATUS logs.
 // Startup, configuration, and manual diagnostics remain enabled.
 // Variant: OLED startup: wait 800 ms; I2C 400 kHz; one display update per processed AIS sentence, after TX or on error.
 /*
   Bluepill + RF7021SE / ADF7021 AIS transmitter from USB AIVDM
-  Quiet debug version: no periodic STATUS spam; PB13 LED linked to PAC/PA-TX
+  Quiet debug version: no periodic STATUS spam; PB5 LED linked to PAC/PA-TX
 
   Purpose:
     - USB CDC Serial receives a single-fragment !AIVDM / !AIVDO NMEA sentence.
@@ -11,7 +13,7 @@
     - RF7021SE/ADF7021 transmits on 161.975 MHz using UART/SPI mode:
         ADF7021 TxRxCLK / module DCLK = transmit DATA input.
         ADF7021 TxRxDATA / module DATA = high-Z in transmit UART/SPI mode.
-    - PB13 LED is ON whenever PAC/PA-TX is active. PB12 is left as input.
+    - PB5 LED is ON whenever PAC/PA-TX is active. PB12 is SD chip select.
     - Serial1 is debug/command UART only.
     - 0.91-inch 128x32 I2C OLED displays the received AIVDM sentence and TX status.
     This build targets the Roger Clark Arduino_STM32 core and remaps I2C1 to PB8/PB9.
@@ -33,8 +35,12 @@
     RF7021SE DCLK    -> PB0   // TxRxCLK, transmit DATA input in UART/SPI mode
     RF7021SE MUX     -> PB1   // set to digital lock detect through R0 DB31:DB29 = 010
 
-    TX LED           -> PB13  // active-high in this sketch
-    PB12             -> input only / unused
+    Own GPS UART TX  -> PB10 -> RS422 driver -> plotter IN+/IN-
+    Own GPS UART RX  -> PB11 (unused)
+    TX LED           -> PB5  // active-high in this sketch
+    PB12             -> SD CS
+    SD SCK/MISO/MOSI -> PB13/PB14/PB15 (SPI2)
+    SD VCC/GND       -> 3.3V/GND
     OLED SCL          -> PB8
     OLED SDA          -> PB9
 
@@ -62,17 +68,25 @@
 #include <Arduino.h>
 #include <string.h>
 #include <stdlib.h>
-#include <math.h>
 #include <Wire.h>
+
+// Set to 1 only when Flash capacity permits the detailed diagnostics.
+#define AIS_VERBOSE_DIAGNOSTICS 0
+#include <SPI.h>
+#include <SdFat.h>  // Bill Greiman SdFat 2.2.3; FAT16/FAT32 only here.
+#include "AisDemoFormat.h"
+
 
 // -----------------------------------------------------------------------------
 // Serial ports
 // -----------------------------------------------------------------------------
 #define USB_NMEA Serial
 #define DBG      Serial1
+#define OWN_NMEA Serial3  // TX PB10 -> 3.3V UART-to-RS422 driver; RX PB11 unused
 
 static const uint32_t USB_BAUD = 115200;   // USB CDC baud value is mostly symbolic, but useful on some cores.
 static const uint32_t DBG_BAUD = 115200;
+static const uint32_t OWN_NMEA_BAUD = 38400; // NMEA 0183, 8N1
 
 // -----------------------------------------------------------------------------
 // Pins
@@ -90,8 +104,8 @@ static const uint32_t DBG_BAUD = 115200;
 
 #define PIN_UART_TX    PA9
 #define PIN_UART_RX    PA10
-#define PIN_TX_LED     PB13
-#define PIN_PB12_UNUSED PB12
+#define PIN_TX_LED     PB5
+#define PIN_SD_CS       PB12
 
 // 0.91-inch 128x32 I2C OLED (usually SSD1306, address 0x3C)
 #define PIN_OLED_SCL    PB8
@@ -144,6 +158,27 @@ static uint16_t g_frameBitLen = 0;
 static bool g_busy = false;
 static bool g_paActive = false;
 static bool g_txLedRequested = false;
+
+// A card is checked only at power-on/reset. Replace cards with power OFF.
+// Explicit SPI2 instance prevents SD initialization from reconfiguring RF PA5-PA7.
+static SPIClass g_sdSpi(2);
+static SdFat32 g_sd;
+static File32 g_demoFile;
+static AisDemoReader<File32> g_demoReader(g_demoFile);
+static AisDemoRecord g_demoRecord;
+static bool g_demoActive = false;
+static bool g_demoHaveRecord = false;
+static uint32_t g_demoEpochMs = 0;
+static uint32_t g_demoPass = 0;
+static uint32_t g_demoSent = 0;
+static uint32_t g_demoDisplayMs = 0;
+static uint32_t g_demoOwnSent = 0;
+// Small pending-output queue avoids blocking AIS scheduling on a whole NMEA line.
+static const uint16_t OWN_QUEUE_SIZE = 512;
+static uint8_t g_ownQueue[OWN_QUEUE_SIZE];
+static uint16_t g_ownHead = 0, g_ownTail = 0;
+
+
 
 enum RadioMode : uint8_t {
   MODE_OFF,
@@ -281,13 +316,13 @@ static bool appendFlag(uint8_t *bits, uint16_t &n, uint16_t maxBits) {
 // -----------------------------------------------------------------------------
 // GPIO / ADF serial interface
 // -----------------------------------------------------------------------------
-// PB13 LED control.
-// Default is active-high: PB13 -> resistor -> LED -> GND.
-// If your LED is wired to 3.3 V and sinks into PB13, change this to 0.
+// PB5 LED control.
+// Default is active-high: PB5 -> resistor -> LED -> GND.
+// If your LED is wired to 3.3 V and sinks into PB5, change this to 0.
 #define TX_LED_ACTIVE_HIGH 1
 
 static void forceTxLedOutput(bool physicalHigh) {
-  // PB13 is confirmed usable on the current proto board; use normal Arduino GPIO only.
+  // TX LED uses PB5, freeing PB10 for USART3 and PB13 for SD SPI2.
   pinMode(PIN_TX_LED, OUTPUT);
   digitalWrite(PIN_TX_LED, physicalHigh ? HIGH : LOW);
 }
@@ -310,7 +345,7 @@ static void setPaActive(bool on) {
 }
 
 static void ledSelfTest() {
-  DBG.println("PB13 LED self-test: ON 500 ms, OFF");
+  DBG.println("PB5 LED self-test: ON 500 ms, OFF");
   setTxLed(true);
   delay(500);
   setTxLed(false);
@@ -416,20 +451,13 @@ static void ceReset() {
 // -----------------------------------------------------------------------------
 // ADF7021 register builders, based on known-good 19.68 MHz settings
 // -----------------------------------------------------------------------------
-static double pfdHz() {
-  return (double)REF_HZ / (double)g_rCounter;
-}
-
 static void calcN(uint32_t rfHz, uint16_t &intN, uint16_t &fracN) {
-  double denom = pfdHz() * 0.5;  // RF_DIV2 enabled.
-  double n = (double)rfHz / denom;
-  intN = (uint16_t)floor(n);
-  uint32_t frac = (uint32_t)((n - (double)intN) * (double)FRAC_DEN + 0.5);
-  if (frac >= FRAC_DEN) {
-    intN++;
-    frac -= FRAC_DEN;
-  }
-  fracN = (uint16_t)frac;
+  // N = 2 * RF * R / REF (RF_DIV2). Round N*32768 exactly using uint64_t.
+  // Avoid software floating-point code on STM32F103C8 (56 KiB app space with DFU).
+  uint64_t numerator = (uint64_t)rfHz * 2U * g_rCounter * FRAC_DEN;
+  uint32_t scaledN = (uint32_t)((numerator + REF_HZ / 2U) / REF_HZ);
+  intN = (uint16_t)(scaledN / FRAC_DEN);
+  fracN = (uint16_t)(scaledN % FRAC_DEN);
 }
 
 static uint32_t buildR0(uint32_t rfHz) {
@@ -508,22 +536,32 @@ static const char *modeName() {
 }
 
 static void printN() {
+#if AIS_VERBOSE_DIAGNOSTICS
   uint16_t intN, fracN;
   calcN(g_rfHz, intN, fracN);
-  double denom = pfdHz() * 0.5;
-  double actual = denom * ((double)intN + (double)fracN / (double)FRAC_DEN);
-
+  uint32_t denominator = 2UL * g_rCounter * FRAC_DEN;
+  uint64_t numerator = (uint64_t)REF_HZ * ((uint32_t)intN * FRAC_DEN + fracN);
+  uint32_t actualHz = (uint32_t)((numerator + denominator / 2U) / denominator);
   DBG.print("RF="); DBG.print(g_rfHz);
   DBG.print(" REF="); DBG.print(REF_HZ);
   DBG.print(" R="); DBG.print(g_rCounter);
-  DBG.print(" PFD="); DBG.print(pfdHz(), 1);
+  DBG.print(" PFD~Hz="); DBG.print(REF_HZ / g_rCounter);
   DBG.print(" INT="); DBG.print(intN);
   DBG.print(" FRAC="); DBG.print(fracN);
-  DBG.print(" actual="); DBG.print(actual, 1);
-  DBG.print(" errHz="); DBG.println(actual - (double)g_rfHz, 1);
+  DBG.print(" actual~Hz="); DBG.print(actualHz);
+  DBG.print(" err~Hz="); DBG.println((int32_t)actualHz - (int32_t)g_rfHz);
+#else
+  uint16_t intN, fracN;
+  calcN(g_rfHz, intN, fracN);
+  char line[64];
+  snprintf(line, sizeof(line), "RF=%lu R=%u INT=%u FRAC=%u", (unsigned long)g_rfHz,
+           (unsigned)g_rCounter, (unsigned)intN, (unsigned)fracN);
+  DBG.println(line);
+#endif
 }
 
 static void printWords() {
+#if AIS_VERBOSE_DIAGNOSTICS
   DBG.println("Words:");
   DBG.print("  R1_extVCO=0x"); DBG.println(buildR1_external_vco_div2(), HEX);
   DBG.print("  R15_NORMAL=0x"); DBG.println(buildR15_normal(), HEX);
@@ -533,10 +571,19 @@ static void printWords() {
   DBG.print("  R0=0x"); DBG.println(buildR0(g_rfHz), HEX);
   DBG.print("  R2_ON=0x"); DBG.println(buildR2_tx(true), HEX);
   DBG.print("  R2_OFF=0x"); DBG.println(buildR2_tx(false), HEX);
+#else
+  printN();
+  DBG.println("Full register dump disabled in C8 compact build");
+#endif
 }
 
 static void status() {
-  DBG.print("STATUS mode="); DBG.print(modeName());
+#if AIS_VERBOSE_DIAGNOSTICS
+  DBG.print("STATUS demo="); DBG.print(g_demoActive ? 1 : 0);
+  DBG.print(" pass="); DBG.print(g_demoPass);
+  DBG.print(" ais="); DBG.print(g_demoSent);
+  DBG.print(" ownNmea="); DBG.print(g_demoOwnSent);
+  DBG.print(" mode="); DBG.print(modeName());
   DBG.print(" busy="); DBG.print(g_busy ? 1 : 0);
   DBG.print(" RF="); DBG.print(g_rfHz);
   DBG.print(" PAlevel="); DBG.print(g_paLevel);
@@ -544,17 +591,29 @@ static void status() {
   DBG.print(" VCOADJ="); DBG.print(g_vcoAdjust);
   DBG.print(" invert="); DBG.print(g_invertTxData ? 1 : 0);
   DBG.print(" strictCS="); DBG.print(g_strictChecksum ? 1 : 0);
+#if AIS_VERBOSE_DIAGNOSTICS
   DBG.print(" PAC="); DBG.print(digitalRead(PIN_ADF_PAC));
   DBG.print(" PAreq="); DBG.print(g_paActive ? 1 : 0);
   DBG.print(" LEDpin="); DBG.print(digitalRead(PIN_TX_LED));
-  DBG.print(" PB12in="); DBG.print(digitalRead(PIN_PB12_UNUSED));
+  DBG.print(" SD_CS="); DBG.print(digitalRead(PIN_SD_CS));
   DBG.print(" LEDreq="); DBG.print(g_txLedRequested ? 1 : 0);
   DBG.print(" DCLK/TXIN="); DBG.print(digitalRead(PIN_ADF_DCLK));
   DBG.print(" DATA/HiZ="); DBG.print(digitalRead(PIN_ADF_DATA));
   DBG.print(" MUX="); DBG.print(digitalRead(PIN_ADF_MUX));
   DBG.print(digitalRead(PIN_ADF_MUX) ? "(LOCK?)" : "(UNLOCK?)");
+#else
+  DBG.print(" LOCK="); DBG.print(digitalRead(PIN_ADF_MUX));
+#endif
   DBG.print(" payloadBits="); DBG.print(g_payloadBitLen);
   DBG.print(" frameBits="); DBG.println(g_frameBitLen);
+#else
+  char line[112];
+  snprintf(line, sizeof(line), "SD=%u pass=%lu AIS=%lu GPS=%lu RF=%lu LOCK=%d mode=%s busy=%u",
+           (unsigned)g_demoActive, (unsigned long)g_demoPass, (unsigned long)g_demoSent,
+           (unsigned long)g_demoOwnSent, (unsigned long)g_rfHz,
+           digitalRead(PIN_ADF_MUX), modeName(), (unsigned)g_busy);
+  DBG.println(line);
+#endif
 }
 
 // -----------------------------------------------------------------------------
@@ -878,6 +937,157 @@ static void startCarrier() {
   status();
 }
 
+
+// -----------------------------------------------------------------------------
+// Boot-selected SD demo. SPI/FAT reads and OLED updates happen between bursts.
+// -----------------------------------------------------------------------------
+static void serviceOwnNmea() {
+  // This core reports ring size minus occupancy; one slot must remain unused.
+  while (g_ownHead != g_ownTail && OWN_NMEA.availableForWrite() > 1) {
+    OWN_NMEA.write(g_ownQueue[g_ownHead]);
+    g_ownHead = (g_ownHead + 1) % OWN_QUEUE_SIZE;
+  }
+}
+
+static bool queueOwnNmea(const uint8_t *payload, uint16_t bytes) {
+  uint16_t room = (g_ownHead + OWN_QUEUE_SIZE - g_ownTail - 1) % OWN_QUEUE_SIZE;
+  if (room < bytes + 2) return false;
+  for (uint16_t i = 0; i < bytes + 2; ++i) {
+    g_ownQueue[g_ownTail] = i < bytes ? payload[i] : (i == bytes ? '\r' : '\n');
+    g_ownTail = (g_ownTail + 1) % OWN_QUEUE_SIZE;
+  }
+  serviceOwnNmea();
+  return true;
+}
+
+static void showSdDemo() {
+  if (!g_oledOk) return;
+  char row[22];
+  oledClearBuffer();
+  oledDrawText(0, 0, "SD DEMO / LOOP");
+  oledDrawText(0, 1, g_demoReader.name);
+  snprintf(row, sizeof(row), "%lus / %lus",
+           (unsigned long)((millis() - g_demoEpochMs) / 1000),
+           (unsigned long)(g_demoReader.loopMs / 1000));
+  oledDrawText(0, 2, row);
+  snprintf(row, sizeof(row), "Loop %lu TX %lu", (unsigned long)g_demoPass,
+           (unsigned long)g_demoSent);
+  oledDrawText(0, 3, row);
+  oledFlush();
+}
+
+static void stopSdDemo(const char *reason) {
+  g_demoActive = false;
+  g_demoHaveRecord = false;
+  g_ownHead = g_ownTail = 0;
+  g_demoFile.close();
+  g_usbLineLen = 0;
+  // Discard queued input so a demo-stop cannot replay old USB commands.
+  while (USB_NMEA.available()) USB_NMEA.read();
+  radioOff(false);
+  DBG.print("SD demo stopped: "); DBG.println(reason);
+  oledShowBoot();
+  oledShowStatusOnly(reason);
+}
+
+static void startSdDemoAtBoot() {
+  oledShowStatusOnly("SD: checking...");
+  // No while(!Serial): standalone USB-power operation must not need a PC.
+  // SHARED_SPI releases CS after each read. A conservative 4 MHz suits short wires.
+  if (!g_sd.begin(SdSpiConfig(PIN_SD_CS, SHARED_SPI, SD_SCK_MHZ(4), &g_sdSpi))) {
+    DBG.println("SD not ready (absent/card/wiring/format); USB mode until reset.");
+    oledShowStatusOnly("USB: SD not ready");
+    return;
+  }
+  if (!g_demoFile.open("demo.bin", O_RDONLY)) {
+    DBG.println("SD: demo.bin missing/unreadable; USB mode until reset.");
+    oledShowStatusOnly("USB: no demo.bin");
+    return;
+  }
+  // Scan EVERY record and CRC before any demo RF burst, then rewind to stream.
+  if (!g_demoReader.validate() || !g_demoReader.next(g_demoRecord)) {
+    stopSdDemo(g_demoReader.error());
+    return;
+  }
+  g_usbLineLen = 0;
+  while (USB_NMEA.available()) USB_NMEA.read();
+  g_demoActive = true;
+  g_demoHaveRecord = true;
+  g_demoPass = 1;
+  g_demoSent = 0;
+  g_demoOwnSent = 0;
+  g_ownHead = g_ownTail = 0;
+  DBG.print("SD demo: "); DBG.print(g_demoReader.name);
+  DBG.print(" frames="); DBG.print(g_demoReader.frameCount);
+  DBG.print(" loopMs="); DBG.println(g_demoReader.loopMs);
+  g_demoEpochMs = millis();
+  showSdDemo();
+  g_demoDisplayMs = millis();
+}
+
+static void serviceSdDemo() {
+  if (!g_demoActive) return;
+  uint32_t elapsed = millis() - g_demoEpochMs;
+  if (!g_demoHaveRecord) {
+    if (elapsed < g_demoReader.loopMs) return;
+    if (!g_demoReader.rewind() || !g_demoReader.next(g_demoRecord)) {
+      stopSdDemo(g_demoReader.error());
+      return;
+    }
+    // Keep an absolute loop clock rather than adding each burst's duration.
+    // An overloaded pass may finish late; avoid accumulating an endless backlog.
+    g_demoEpochMs += g_demoReader.loopMs;
+    if ((uint32_t)(millis() - g_demoEpochMs) >= g_demoReader.loopMs) {
+      DBG.println("SD demo overrun: resynchronizing next loop");
+      g_demoEpochMs = millis();
+    }
+    ++g_demoPass;
+    g_demoSent = 0;
+    g_demoOwnSent = 0;
+    g_demoHaveRecord = true;
+    elapsed = millis() - g_demoEpochMs;
+  }
+  if (elapsed < g_demoRecord.atMs) {
+    if ((uint32_t)(millis() - g_demoDisplayMs) >= 1000) {
+      showSdDemo();
+      g_demoDisplayMs = millis();
+    }
+    return;
+  }
+  if (g_demoRecord.kind == 1) {
+    if (!queueOwnNmea(g_demoRecord.payload, g_demoRecord.bitCount / 8)) {
+      stopSdDemo("own NMEA overflow");
+      return;
+    }
+    ++g_demoOwnSent;
+  } else {
+    g_payloadBitLen = g_demoRecord.bitCount;
+    for (uint16_t i = 0; i < g_payloadBitLen; ++i)
+      g_payloadBits[i] = (g_demoRecord.payload[i / 8] >> (7 - i % 8)) & 1;
+    g_rfHz = g_demoRecord.channel == 'B' ? RF_CH_B : RF_CH_A;
+    if (!buildAisFrameBitsFromPayload(g_payloadBits, g_payloadBitLen,
+                                    g_frameBits, g_frameBitLen)) {
+      stopSdDemo("frame build error");
+      return;
+    }
+    if (!transmitBuiltAisFrame()) {
+      stopSdDemo("TX/PLL error");
+      return;
+    }
+    ++g_demoSent;
+  }
+  if (g_demoReader.atEnd()) {
+    g_demoHaveRecord = false;
+    showSdDemo();
+    g_demoDisplayMs = millis();
+  } else if (!g_demoReader.next(g_demoRecord)) {
+    stopSdDemo(g_demoReader.error());
+  } else if ((uint32_t)(millis() - g_demoDisplayMs) >= 1000) {
+    showSdDemo();
+    g_demoDisplayMs = millis();
+  }
+}
+
 static void handleNmeaLine(const char *line) {
   if (strncmp(line, "!AIVDM", 6) != 0 && strncmp(line, "!AIVDO", 6) != 0) {
     DBG.print("USB ignored: "); DBG.println(line);
@@ -916,6 +1126,12 @@ static void handleNmeaLine(const char *line) {
 // Services
 // -----------------------------------------------------------------------------
 static void serviceUsbNmea() {
+  if (g_demoActive) {
+    while (USB_NMEA.available()) USB_NMEA.read();
+    g_usbLineLen = 0;
+    return;
+  }
+
   while (USB_NMEA.available()) {
     char c = (char)USB_NMEA.read();
     if (c == '\r' || c == '\n') {
@@ -950,6 +1166,9 @@ static void scanReadback() {
 }
 
 static void help() {
+#if AIS_VERBOSE_DIAGNOSTICS
+  DBG.println("SD: boot-only demo.bin auto-loop; power OFF to swap cards.");
+  DBG.println("SD demo: 0 stops to USB until reset; ?/s allowed during replay.");
   DBG.println("Debug commands on Serial1:");
   DBG.println("  ?  help");
   DBG.println("  s  status");
@@ -959,8 +1178,8 @@ static void help() {
   DBG.println("  B  set AIS CH B 162.025 MHz");
   DBG.println("  p  start PN9 continuous test pattern, R15 mode 5");
   DBG.println("  c  start carrier continuous test, R15 mode 1");
-  DBG.println("  l  PB13 LED ON test only, no RF change");
-  DBG.println("  o  PB13 LED OFF test only, no RF change");
+  DBG.println("  l  PB5 LED ON test only, no RF change");
+  DBG.println("  o  PB5 LED OFF test only, no RF change");
   DBG.println("  0  TX off / stop PN9 or carrier");
   DBG.println("  x  send built-in sample AIVDM once");
   DBG.println("  i  toggle TX data polarity inversion and resend sample if desired");
@@ -970,11 +1189,20 @@ static void help() {
   DBG.println("  +  PA level up");
   DBG.println("  -  PA level down");
   DBG.println("USB CDC Serial accepts raw !AIVDM/!AIVDO lines only.");
+#else
+  DBG.println("? help; s status; w PLL; e readback; A/B channel; p PN9; c carrier");
+  DBG.println("l/o LED; 0 stop; x sample; i invert; K checksum; v/j VCO; +/- PA");
+  DBG.println("SD demo: boot-only; 0 to USB; swap cards power OFF");
+#endif
 }
 
 static void handleDebugChar(char c) {
   if (c == '\r' || c == '\n' || c == ' ') return;
 
+  if (g_demoActive && c != '0' && c != '?' && c != 's') {
+    DBG.println("SD demo active: use '0' to stop before manual commands.");
+    return;
+  }
   switch (c) {
     case '?': help(); break;
     case 's': status(); break;
@@ -984,9 +1212,9 @@ static void handleDebugChar(char c) {
     case 'B': g_rfHz = RF_CH_B; DBG.println("RF set CH B 162.025 MHz"); printN(); status(); break;
     case 'p': startPn9(); break;
     case 'c': startCarrier(); break;
-    case 'l': DBG.println("PB13 LED forced ON test"); setTxLed(true); status(); break;
-    case 'o': DBG.println("PB13 LED forced OFF test"); setTxLed(false); status(); break;
-    case '0': radioOff(true); break;
+    case 'l': DBG.println("PB5 LED forced ON test"); setTxLed(true); status(); break;
+    case 'o': DBG.println("PB5 LED forced OFF test"); setTxLed(false); status(); break;
+    case '0': if (g_demoActive) stopSdDemo("USB: demo stopped"); radioOff(true); break;
     case 'x': {
       static const char sample[] = "!AIVDM,1,1,,A,15Muq@002>G?svP00<:O?vN60<0,0*7C";
       handleNmeaLine(sample);
@@ -1051,7 +1279,8 @@ void setup() {
   pinMode(PIN_ADF_INTLK, INPUT);
   dclkAsInputPulldown();
   pinMode(PIN_ADF_MUX, INPUT);
-  pinMode(PIN_PB12_UNUSED, INPUT);
+  digitalWrite(PIN_SD_CS, HIGH);
+  pinMode(PIN_SD_CS, OUTPUT);
   pinMode(PIN_TX_LED, OUTPUT);
   setTxLed(false);
 
@@ -1064,6 +1293,8 @@ void setup() {
 
   USB_NMEA.begin(USB_BAUD);
   DBG.begin(DBG_BAUD);
+  OWN_NMEA.begin(OWN_NMEA_BAUD);
+  pinMode(PB11, INPUT_PULLUP); // unused USART3 RX
 
   // Roger Clark Arduino_STM32 core:
   // I2C1 remapped to PB8=SCL / PB9=SDA by OLEDWire(1, I2C_REMAP).
@@ -1076,14 +1307,20 @@ void setup() {
     oledShowBoot();
   }
   pinMode(PIN_UART_RX, INPUT_PULLUP);  // re-apply after Serial1.begin()
-  pinMode(PIN_PB12_UNUSED, INPUT);      // keep PB12 high-Z/unused
+  digitalWrite(PIN_SD_CS, HIGH);
+  pinMode(PIN_SD_CS, OUTPUT);      // SD deselected before its one-time boot check
 
   DBG.println();
+#if AIS_VERBOSE_DIAGNOSTICS
   DBG.println("Bluepill + RF7021SE/ADF7021 USB-AIVDM AIS TX final-ish test");
   DBG.println("USB CDC Serial: raw !AIVDM/!AIVDO input");
   DBG.println("Serial1 PA9/PA10: debug only, 115200 bps, PA10 pull-up enabled");
+  DBG.println("Own GPS: USART3 TX PB10, 38400 8N1; RS422 driver required; LED PB5");
   DBG.println("RF default: 161.975 MHz, external VCO + RF_DIV2, R=2, VCOBIAS=2, VCOADJ=2");
-  DBG.println("TX LED: PB13 active HIGH, linked to PAC/PA-TX ON; PB12 is input/unused");
+  DBG.println("TX LED: PB5 active HIGH, linked to PAC/PA-TX ON; PB12=SD CS; SPI2 PB13/PB14/PB15");
+#else
+  DBG.println("AIS SD/GPS compact: SD=SPI2 GPS=PB10/38400 LED=PB5 DBG=PA9/10");
+#endif
   DBG.print("OLED: PB8=SCL PB9=SDA addr=0x3C status="); DBG.println(g_oledOk ? "OK" : "NOT FOUND");
   ledSelfTest();
   DBG.println("WARNING: dummy load / attenuator / shielded / direct-coupled setup only.");
@@ -1093,9 +1330,12 @@ void setup() {
   printN();
   printWords();
   help();
+  startSdDemoAtBoot();
 }
 
 void loop() {
   serviceUsbNmea();
   serviceDebugUart();
+  serviceOwnNmea();
+  serviceSdDemo();
 }
