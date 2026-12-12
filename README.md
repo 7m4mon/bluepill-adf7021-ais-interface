@@ -60,6 +60,16 @@ The ADF7021 Gaussian filter uses BT=0.5, while AIS specifies BT=0.4, so this pro
 
 In the current bench setup, the firmware processes one single-fragment AIS sentence in approximately **10 sentences per second**.
 
+## 2026-12-12: 実機動作確認
+
+SDカードからの単体デモと、自船NMEA出力を組み合わせた構成について、ユーザー環境で動作確認できました。
+他船AISはRF7021SEへ、自船RMC/GGA/HDTはPB10（USART3 TX）からMAX485を介して
+プロッタの差動NMEA入力へ接続し、共通の再生時計で出力します。
+自船NMEAは **38400bps・8N1**、デバッグUARTはPA9/PA10の115200bpsです。
+
+使用するのは下記のC8軽量版です。SDファイルの作成・配線・運用方法は、
+[SD単体デモの手順](bluepill_rf7021se_ais_tx/SD_DEMO.md)を参照してください。
+
 ## 2026-11-03: SD単体デモと自船GPS同期
 
 PCを接続せずに、SDカード上のシナリオを繰り返し再生するモードを追加しました。
